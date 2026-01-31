@@ -1,8 +1,12 @@
+use regex::Regex;
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
+
 pub struct Config {
+    pub recursive_search: bool,
+    pub use_regex: bool,
     pub query: String,
     pub file_path: String,
     pub ignore_case: bool,
@@ -10,21 +14,35 @@ pub struct Config {
 
 impl Config {
     pub fn build(mut args: impl Iterator<Item = String>) -> Result<Config, &'static str> {
-        args.next();
+        args.next(); // skip program name
 
-        let query = match args.next() {
-            Some(arg) => arg,
-            None => return Err("Didn't get a query string"),
-        };
+        let mut recursive_search = false;
+        let mut use_regex = false;
+        let mut query = None;
+        let mut file_path = None;
 
-        let file_path = match args.next() {
-            Some(arg) => arg,
-            None => return Err("Didn't get a file path"),
-        };
+        for arg in args {
+            match arg.as_str() {
+                "-r" | "--recursive" => recursive_search = true,
+                "-e" | "--regex" => use_regex = true,
+                "-i" | "--ignore-case" => {} // handled by env var
+                _ => {
+                    if query.is_none() {
+                        query = Some(arg);
+                    } else if file_path.is_none() {
+                        file_path = Some(arg);
+                    }
+                }
+            }
+        }
 
+        let query = query.ok_or("Didn't get a query string")?;
+        let file_path = file_path.ok_or("Didn't get a file path")?;
         let ignore_case = env::var("IGNORE_CASE").is_ok();
 
         Ok(Config {
+            recursive_search,
+            use_regex,
             query,
             file_path,
             ignore_case,
@@ -32,27 +50,54 @@ impl Config {
     }
 }
 
+fn build_matcher(query: &str, use_regex: bool, ignore_case: bool) -> Result<Regex, regex::Error> {
+    let pattern = if use_regex {
+        query.to_string()
+    } else {
+        // Escapes special chars like . * + ? etc
+        // regex::escape("file.txt") -> Returns "file\.txt"
+        regex::escape(query) 
+    };
+
+    let pattern = if ignore_case {
+        format!("(?i){}", pattern)
+    } else {
+        pattern
+    };
+
+    Regex::new(&pattern)
+}
+
 pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let matcher = build_matcher(&config.query, config.use_regex, config.ignore_case)?;
+
     let path = Path::new(&config.file_path);
 
     if path.is_dir() {
-        search_directory(path, &config)?;
+        search_directory(path, &config, &matcher)?;
     } else {
-        search_file(path, &config)?;
+        search_file(path, &matcher)?;
     }
 
     Ok(())
 }
 
-fn search_directory(path: &Path, config: &Config) -> Result<(), Box<dyn Error>> {
+fn search_directory(path: &Path, config: &Config, matcher: &Regex) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let path = entry.path();
 
         if path.is_dir() {
-            search_directory(&path, config)?;
+            if config.recursive_search {
+                search_directory(&path, config, matcher)?;
+            } else {
+                eprintln!(
+                    "Skipping direcotyr: {} (use -r for recursive search)",
+                    path.display()
+                );
+            }
         } else if path.is_file() {
-            if let Err(e) = search_file(&path, config) {
+            if let Err(e) = search_file(&path, matcher) {
                 eprintln!("Warning: Could not read {}: {}", path.display(), e);
             }
         }
@@ -61,39 +106,36 @@ fn search_directory(path: &Path, config: &Config) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-fn search_file(path: &Path, config: &Config) -> Result<(), Box<dyn Error>> {
+fn search_file(path: &Path, matcher: &Regex) -> Result<(), Box<dyn Error>> {
     let contents = fs::read_to_string(path)?;
-
-    let results = if config.ignore_case {
-        search_case_insensitive(&config.query, &contents)
-    } else {
-        search(&config.query, &contents)
-    };
+    let results = search(matcher, &contents);
 
     if !results.is_empty() {
         println!("\n--- {} ---", path.display());
-        for line in results {
-            println!("{line}");
+        for (line_num, line) in results {
+            println!("{}: {}", line_num, line);
         }
     }
 
     Ok(())
 }
 
-pub fn search<'a>(query: &str, contents: &'a str) -> Vec<&'a str> {
+pub fn search<'a>(matcher: &Regex, contents: &'a str) -> Vec<(usize, &'a str)> {
     contents
         .lines()
-        .filter(|line| line.contains(query))
+        .enumerate()
+        .filter(|(_, line)| matcher.is_match(line))
+        .map(|(num, line)| (num + 1, line))
         .collect()
 }
 
-pub fn search_case_insensitive<'a>(query: &str, contents: &'a str) -> Vec<&'a str> {
+pub fn search_case_insensitive<'a>(query: &str, contents: &'a str) -> Vec<(usize, &'a str)> {
     let query = query.to_lowercase();
     let mut results = Vec::new();
 
-    for line in contents.lines() {
-        if line.to_lowercase().contains(&query) {
-            results.push(line);
+    for line in contents.lines().enumerate() {
+        if line.1.to_lowercase().contains(&query) {
+            results.push((line.0 + 1, line.1));
         }
     }
 
@@ -113,7 +155,11 @@ safe, fast, productive.
 Pick three.
 Duct tape.";
 
-        assert_eq!(vec!["safe, fast, productive."], search(query, contents));
+        let matcher = build_matcher(query, false, false).unwrap();
+        assert_eq!(
+            vec![(2, "safe, fast, productive.")],
+            search(&matcher, contents)
+        );
     }
 
     #[test]
@@ -125,9 +171,40 @@ safe, fast, productive.
 Pick three.
 Trust me.";
 
+        let matcher = build_matcher(query, false, true).unwrap();
         assert_eq!(
-            vec!["Rust:", "Trust me."],
-            search_case_insensitive(query, contents)
+            vec![(1, "Rust:"), (4, "Trust me.")],
+            search(&matcher, contents)
+        );
+    }
+
+    #[test]
+    fn regex_digits() {
+        let pattern = r"\d+";
+        let contents = "\
+No numbers here.
+Line with 123 numbers.
+Another line.";
+
+        let matcher = build_matcher(pattern, true, false).unwrap();
+        assert_eq!(
+            vec![(2, "Line with 123 numbers.")],
+            search(&matcher, contents)
+        );
+    }
+
+    #[test]
+    fn plain_text_with_special_chars() {
+        // Without regex::escape, "file.txt" would match "filextxt"
+        let query = "file.txt";
+        let contents = "\
+Open file.txt now.
+Open filextxt now.";
+
+        let matcher = build_matcher(query, false, false).unwrap();
+        assert_eq!(
+            vec![(1, "Open file.txt now.")],
+            search(&matcher, contents)
         );
     }
 }
