@@ -1,8 +1,17 @@
 use regex::Regex;
 use std::env;
 use std::error::Error;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::Path;
+
+// reference for printing colored text using ANSI escape code
+// https://stackoverflow.com/questions/69981449/how-do-i-print-colored-text-to-the-terminal-in-rust
+const RED: &str = "\x1b[31m";
+const BOLD: &str = "\x1b[1m";
+const RESET: &str = "\x1b[0m";
+const BRIGHT_MAGENTA: &str = "\x1b[95m";
+const YELLOW: &str = "\x1b[33m";
 
 pub struct Config {
     pub recursive_search: bool,
@@ -56,7 +65,7 @@ fn build_matcher(query: &str, use_regex: bool, ignore_case: bool) -> Result<Rege
     } else {
         // Escapes special chars like . * + ? etc
         // regex::escape("file.txt") -> Returns "file\.txt"
-        regex::escape(query) 
+        regex::escape(query)
     };
 
     let pattern = if ignore_case {
@@ -82,6 +91,24 @@ pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn is_binary(path: &Path) -> bool {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+
+    let mut reader = BufReader::new(file);
+    let mut buffer = [0u8; 8192];
+
+    let bytes_read = match reader.read(&mut buffer) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+
+    // Check for null bytes (strong indicator of binary)
+    buffer[..bytes_read].contains(&0)
+}
+
 fn search_directory(path: &Path, config: &Config, matcher: &Regex) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -98,7 +125,13 @@ fn search_directory(path: &Path, config: &Config, matcher: &Regex) -> Result<(),
             }
         } else if path.is_file() {
             if let Err(e) = search_file(&path, matcher) {
-                eprintln!("Warning: Could not read {}: {}", path.display(), e);
+                eprintln!(
+                    "{}Warning: Could not read {}: {}{}",
+                    YELLOW,
+                    path.display(),
+                    e,
+                    RESET
+                );
             }
         }
     }
@@ -107,13 +140,25 @@ fn search_directory(path: &Path, config: &Config, matcher: &Regex) -> Result<(),
 }
 
 fn search_file(path: &Path, matcher: &Regex) -> Result<(), Box<dyn Error>> {
+    if is_binary(path) {
+        return Ok(());
+    }
     let contents = fs::read_to_string(path)?;
     let results = search(matcher, &contents);
 
     if !results.is_empty() {
-        println!("\n--- {} ---", path.display());
+        println!(
+            "\n--- {} ---",
+            format!("{}{}{}", BRIGHT_MAGENTA, path.display(), BRIGHT_MAGENTA)
+        );
         for (line_num, line) in results {
-            println!("{}: {}", line_num, line);
+            let highlited =
+                matcher.replace_all(line, format!("{}{}{}", RED, matcher.as_str(), RESET));
+            println!(
+                "{}: {}",
+                format!("{}{}{}", BOLD, line_num, RESET),
+                highlited
+            );
         }
     }
 
@@ -202,9 +247,6 @@ Open file.txt now.
 Open filextxt now.";
 
         let matcher = build_matcher(query, false, false).unwrap();
-        assert_eq!(
-            vec![(1, "Open file.txt now.")],
-            search(&matcher, contents)
-        );
+        assert_eq!(vec![(1, "Open file.txt now.")], search(&matcher, contents));
     }
 }
